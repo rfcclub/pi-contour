@@ -69,11 +69,13 @@ function collect(before: Model, after: Model, changed: Set<string>, options: Ana
   const push = (finding: Omit<Finding, "id">): void => {
     findings.push({ ...finding, blocking: finding.blocking && evidence({ explicit: finding.category === "policy", direct: finding.evidence.some(site => site.relation === "relative import"), ambiguous: finding.evidence.some(site => site.relation === "possible import") }).blocking, id: digest(JSON.stringify([finding.category, finding.title, finding.evidence, finding.before, finding.after])).slice(0, 20) });
   };
+  const isMetricsOmission = (gap: { reason: string }): boolean => !gap.reason.startsWith("unresolved kotlin import:");
   for (const file of changed) {
     const current = after.files.get(file), previous = before.files.get(file);
     if (!current) continue;
     // Missing baseline extraction must not be interpreted as zero complexity.
-    if ((before.snapshot.files.has(file) && !previous) || before.omissions.some(gap => gap.file === file)) continue;
+    // Unresolved Kotlin imports (e.g. JDK/third-party packages) do not invalidate file metrics.
+    if ((before.snapshot.files.has(file) && !previous) || before.omissions.some(gap => gap.file === file && isMetricsOmission(gap))) continue;
     for (const callable of current.callables) {
       const old = previous?.callables.find(f => f.id === callable.id);
       if (callable.cc > 10 && callable.decisions > (old?.decisions ?? 0)) push({ category: "complexity", title: `${callable.name}: decision load increased`, evidence: [{ file, line: callable.line, endLine: callable.endLine }], before: old?.decisions ?? 0, after: callable.decisions, unit: "decisions (CC = decisions + 1)", question: "Is this additional branching required, or can responsibilities be separated without merely distributing the same decisions?", blocking: false });
@@ -90,14 +92,14 @@ function collect(before: Model, after: Model, changed: Set<string>, options: Ana
   const oldClones = new Map<string, number>();
   for (const analysis of before.files.values()) for (const callable of analysis.callables) oldClones.set(callable.cloneHash, (oldClones.get(callable.cloneHash) ?? 0) + 1);
   for (const group of after.clones) {
-    if (group.some(site => before.omissions.some(gap => gap.file === site.file))) continue;
+    if (group.some(site => before.omissions.some(gap => gap.file === site.file && isMetricsOmission(gap)))) continue;
     const previous = oldClones.get(group[0]!.callable.cloneHash) ?? 0;
     if (group.length <= previous || !group.some(site => changed.has(site.file))) continue;
     push({ category: "duplication", title: "Additional exact-token callable copies", evidence: group.slice(0, 8).map(({ file, callable }) => ({ file, line: callable.line, endLine: callable.endLine, relation: "same body token sequence", witness: callable.name })), before: previous, after: group.length, unit: "copies", question: "Do these implementations represent one responsibility, or is their independence intentional? Compare signatures and surrounding contracts before sharing code.", blocking: false });
   }
   const oldImports = exactImports(before), imports = exactImports(after);
   const oldPairs = new Set(oldImports.map(e => `${e.from}\0${e.to}`));
-  const missingBaseline = new Set(before.omissions.map(gap => gap.file));
+  const missingBaseline = new Set(before.omissions.filter(isMetricsOmission).map(gap => gap.file));
   const added = imports.filter(e => !missingBaseline.has(e.from) && !missingBaseline.has(e.to) && !oldPairs.has(`${e.from}\0${e.to}`));
   for (const edge of added) {
     if (regionOf(edge.from) !== regionOf(edge.to)) push({ category: "coupling", title: `New dependency across directory regions`, evidence: [edge.evidence, { file: edge.to, line: 1, relation: "import target" }], before: 0, after: 1, unit: "direct dependency", question: "Should this region know about that implementation? Directory regions are a proxy, not declared architectural boundaries.", blocking: false });
@@ -106,7 +108,7 @@ function collect(before: Model, after: Model, changed: Set<string>, options: Ana
   // Separate Kotlin cross-package branch; relative-import exactImports above stays unchanged.
   const oldKtPkgs = new Set((before.kotlinImports ?? []).map(e => `${e.from}\0${e.pkg}`));
   const seenAddedKtPkgs = new Set<string>();
-  const oldKtParseFailed = new Set(before.omissions.filter(gap => !gap.reason.startsWith("unresolved kotlin import:")).map(gap => gap.file));
+  const oldKtParseFailed = new Set(before.omissions.filter(isMetricsOmission).map(gap => gap.file));
   for (const edge of after.kotlinImports ?? []) {
     const fromPkg = after.files.get(edge.from)?.kotlin?.pkg ?? "";
     if (!edge.pkg || edge.pkg === fromPkg) continue;

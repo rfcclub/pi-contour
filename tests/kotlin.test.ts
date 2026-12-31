@@ -284,4 +284,98 @@ describe("Kotlin review witnesses, --base, coverage, and determinism", () => {
     );
     expect(report.findings.filter(f => f.category === "coupling")).toHaveLength(0);
   });
+
+  it("keeps complexity and duplication findings when baseline has unresolved external Kotlin imports", async () => {
+    const before = await buildModel(snapshot({
+      "src/App.kt": "package app\nimport java.time.Instant\nfun nowLabel(): String = Instant.now().toString()\n",
+    }), new MetricsCache());
+    const after = await buildModel(snapshot({
+      "src/App.kt": [
+        "package app",
+        "import java.time.Instant",
+        "fun nowLabel(): String = Instant.now().toString()",
+        "fun branchy(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int): Int {",
+        "  var out = 0",
+        "  if (a > 0) out += 1",
+        "  if (b > 0) out += 2",
+        "  if (c > 0) out += 4",
+        "  if (d > 0) out += 8",
+        "  if (e > 0) out += 16",
+        "  if (f > 0) out += 32",
+        "  if (a > b) out += 1",
+        "  if (b > c) out += 1",
+        "  if (c > d) out += 1",
+        "  if (d > e) out += 1",
+        "  if (e > f) out += 1",
+        "  return out",
+        "}",
+        `fun copyOne(base: Int, offset: Int, limit: Int, step: Int): Int ${cloneBody}`,
+        `fun copyTwo(base: Int, offset: Int, limit: Int, step: Int): Int ${cloneBody}`,
+      ].join("\n"),
+    }), new MetricsCache());
+
+    const report = await reviewModels(
+      { root: "/tmp/x", target: "working-tree", before: before.snapshot, after: after.snapshot, changed: ["src/App.kt"] },
+      before,
+      after,
+      optionsFor(),
+    );
+    expect(report.coverage.before.some(o => o.reason.includes("java.time.Instant"))).toBe(true);
+    expect(report.findings.some(f => f.category === "complexity" && f.title.includes("branchy"))).toBe(true);
+    expect(report.findings.some(f => f.category === "duplication")).toBe(true);
+  });
+
+  it("does not attribute a modified or annotated function to a preceding bodyless class", async () => {
+    const body11 = [
+      "private fun g(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int): Int {",
+      "  var out = 0",
+      "  if (a > 0) out += 1",
+      "  if (b > 0) out += 2",
+      "  if (c > 0) out += 4",
+      "  if (d > 0) out += 8",
+      "  if (e > 0) out += 16",
+      "  if (f > 0) out += 32",
+      "  if (a > b) out += 1",
+      "  if (b > c) out += 1",
+      "  if (c > d) out += 1",
+      "  if (d > e) out += 1",
+      "  if (e > f) out += 1",
+      "  return out",
+      "}",
+    ].join("\n");
+    const before = await buildModel(snapshot({
+      "src/Sample.kt": `package app\nclass A\n${body11}\n`,
+    }), new MetricsCache());
+    const after = await buildModel(snapshot({
+      "src/Sample.kt": `package app\nclass A\nclass B\n${body11}\n@Deprecated("x")\nfun annotated() { }\nclass Outer {\n  class Marker\n}\nfun afterOuter() { }\n`,
+    }), new MetricsCache());
+
+    const gBefore = before.files.get("src/Sample.kt")!.callables.find(c => c.name.endsWith("g"));
+    const gAfter = after.files.get("src/Sample.kt")!.callables.find(c => c.name.endsWith("g"));
+    expect(gBefore?.name).toBe("g");
+    expect(gAfter?.name).toBe("g");
+    expect(after.files.get("src/Sample.kt")!.callables.find(c => c.name.endsWith("annotated"))?.name).toBe("annotated");
+    expect(after.files.get("src/Sample.kt")!.callables.find(c => c.name.endsWith("afterOuter"))?.name).toBe("afterOuter");
+
+    const report = await reviewModels(
+      { root: "/tmp/x", target: "working-tree", before: before.snapshot, after: after.snapshot, changed: ["src/Sample.kt"] },
+      before,
+      after,
+      optionsFor(),
+    );
+    expect(report.findings.some(f => f.title.includes("B.g"))).toBe(false);
+  });
+
+  it("keeps newline-leading else / else if branches inside expression bodies", () => {
+    const src = [
+      "package app",
+      "fun classify(x: Int): String = if (x > 10) \"high\"",
+      "  else if (x > 0) \"low\"",
+      "  else if (x == 0) \"zero\"",
+      "  else \"neg\"",
+    ].join("\n");
+    const analysis = extractKotlinMetrics({ file: "src/Expr.kt", text: src, hash: digest(src) });
+    const fn = analysis.callables.find(c => c.name === "classify");
+    expect(fn?.decisions).toBe(3);
+  });
 });

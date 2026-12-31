@@ -497,7 +497,8 @@ function exprBodyEnd(tokens: KotlinToken[], start: number): number {
         }
         // Continuation operators on the previous or current line keep the expression open.
         const prevCont = prev.kind === "punct" && (prev.text === "." || prev.text === "?." || prev.text === "=" || prev.text === "{" || prev.text === "," || prev.text === "+" || prev.text === "-" || prev.text === "*" || prev.text === "/" || prev.text === "&&" || prev.text === "||" || prev.text === "?:" || prev.text === "->");
-        const curCont = t.kind === "punct" && (t.text === "." || t.text === "?." || t.text === "{" || t.text === "&&" || t.text === "||" || t.text === "?:");
+        const curCont = (t.kind === "punct" && (t.text === "." || t.text === "?." || t.text === "{" || t.text === "&&" || t.text === "||" || t.text === "?:"))
+          || (t.kind === "ident" && t.text === "else");
         if (!prevCont && !curCont && !(prev.kind === "ident" && prev.text === "return")) {
           return i;
         }
@@ -612,8 +613,12 @@ export function extractKotlinMetrics(input: SourceFile): FileAnalysis {
             else if (lt.text === "{" && paren === 0 && angle === 0) {
               ownerStack.push({ name, depth: braceDepth + 1 });
               break;
-            } else if (lt.text === ";" && paren === 0 && angle === 0) break;
-          } else if (paren === 0 && angle === 0 && lt.line > tokens[look - 1]!.endLine && TOP_DECL_KEYWORDS.has(lt.text)) {
+            } else if ((lt.text === ";" || lt.text === "}") && paren === 0 && angle === 0) break;
+            else if (lt.text === "@" && paren === 0 && angle === 0 && lt.line > tokens[look - 1]!.endLine) break;
+          } else if (
+            paren === 0 && angle === 0 && lt.line > tokens[look - 1]!.endLine
+            && (TOP_DECL_KEYWORDS.has(lt.text) || MODIFIER_KEYWORDS.has(lt.text))
+          ) {
             break;
           }
           look++;
@@ -690,8 +695,13 @@ export function extractKotlinMetrics(input: SourceFile): FileAnalysis {
             break;
           } else if (t.text === "}" && paren === 0 && angle === 0) {
             break;
+          } else if (t.text === "@" && paren === 0 && angle === 0 && t.line > tokens[idx - 1]!.endLine) {
+            break;
           }
-        } else if (paren === 0 && angle === 0 && t.line > tokens[idx - 1]!.endLine && TOP_DECL_KEYWORDS.has(t.text)) {
+        } else if (
+          paren === 0 && angle === 0 && t.line > tokens[idx - 1]!.endLine
+          && (TOP_DECL_KEYWORDS.has(t.text) || MODIFIER_KEYWORDS.has(t.text))
+        ) {
           break;
         }
         idx++;
