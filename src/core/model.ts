@@ -1,7 +1,7 @@
 import { assembleFactGraph, type SnapshotFacts } from "pi-fovea/substrate";
 import { MetricsCache } from "./metrics.js";
 import { yieldLoop } from "./util.js";
-import { regionOf, type FileAnalysis, type Model, type Snapshot, type Totals } from "./types.js";
+import { regionOf, type FileAnalysis, type KotlinImportEdge, type Model, type Snapshot, type Totals } from "./types.js";
 
 export const emptyTotals = (): Totals => ({ sloc: 0, functions: 0, decisions: 0, mass: 0, complexMass: 0, erosion: 0, flaggedLines: 0, cloneLines: 0, verboseLines: 0, verbosity: 0 });
 
@@ -29,6 +29,53 @@ export async function buildModel(snapshot: Snapshot, cache: MetricsCache, signal
   }
   signal?.throwIfAborted();
   const graph = await assembleFactGraph(facts);
+  // Resolve Kotlin imports against declarations in this snapshot; unresolved imports stay omissions.
+  const kotlinPkgFiles = new Map<string, string[]>();
+  const kotlinFqn = new Map<string, string[]>();
+  for (const [file, analysis] of files) {
+    const kt = analysis.kotlin;
+    if (!kt || !kt.pkg) continue;
+    const pkgList = kotlinPkgFiles.get(kt.pkg) ?? [];
+    pkgList.push(file);
+    kotlinPkgFiles.set(kt.pkg, pkgList);
+    for (const name of kt.declared) {
+      const fqn = `${kt.pkg}.${name}`;
+      const hits = kotlinFqn.get(fqn) ?? [];
+      if (!hits.includes(file)) hits.push(file);
+      kotlinFqn.set(fqn, hits);
+    }
+  }
+  const resolveKotlin = (spec: string): string[] => {
+    if (spec.endsWith(".*")) return [...new Set(kotlinPkgFiles.get(spec.slice(0, -2)) ?? [])].sort();
+    for (let fqn = spec; fqn.includes("."); fqn = fqn.slice(0, fqn.lastIndexOf("."))) {
+      const hits = kotlinFqn.get(fqn);
+      if (hits) return [...new Set(hits)].sort();
+    }
+    return [];
+  };
+  const kotlinImports: KotlinImportEdge[] = [];
+  for (const [file, analysis] of files) {
+    const kt = analysis.kotlin;
+    if (!kt) continue;
+    for (const imp of kt.imports) {
+      const hits = resolveKotlin(imp.spec);
+      if (!hits.length) {
+        omissions.push({ file, reason: `unresolved kotlin import: ${imp.spec} (line ${imp.line})` });
+        continue;
+      }
+      for (const target of hits) {
+        if (target === file) continue;
+        kotlinImports.push({
+          from: file,
+          to: target,
+          spec: imp.spec,
+          pkg: imp.pkg,
+          evidence: { file, line: imp.line, relation: "kotlin import", witness: `import ${imp.spec} (pkg ${imp.pkg || "(default)"}) -> ${target}` },
+        });
+      }
+    }
+  }
+  kotlinImports.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to) || a.spec.localeCompare(b.spec));
   const groups = new Map<string, Model["clones"][number]>();
   for (const [file, analysis] of files) for (const callable of analysis.callables) {
     if (callable.tokenCount < 30 || callable.cloneLines.length < 4) continue;
@@ -56,5 +103,5 @@ export async function buildModel(snapshot: Snapshot, cache: MetricsCache, signal
     }
   }
   for (const out of [totals, ...Object.values(regions)]) { out.erosion = out.mass ? out.complexMass / out.mass : 0; out.verbosity = out.sloc ? out.verboseLines / out.sloc : 0; }
-  return { snapshot, files, graph, totals, regions, clones, omissions };
+  return { snapshot, files, graph, totals, regions, clones, omissions, kotlinImports };
 }

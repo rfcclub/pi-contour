@@ -10,8 +10,8 @@ interface WorkEntry { stamp: string; source: SourceFile }
 interface Blob { text: string; hash: string; bytes: number }
 export interface SnapshotLimits { maxFiles: number; maxFileBytes: number; maxTotalBytes: number }
 const DEFAULT_LIMITS: SnapshotLimits = { maxFiles: 2000, maxFileBytes: 512 * 1024, maxTotalBytes: 32 * 1024 * 1024 };
-const SUPPORTED = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
-const CODE = /\.(?:py|go|rs|java|kt|rb|c|cc|cpp|h|cs|swift|ex|exs|vue|svelte|php)$/i;
+const SUPPORTED = /\.(?:[cm]?[jt]s|[jt]sx|kts?)$/i;
+const CODE = /\.(?:py|go|rs|java|rb|c|cc|cpp|h|cs|swift|ex|exs|vue|svelte|php)$/i;
 const EXCLUDED = /(?:^|\/)(?:node_modules|vendor|dist|build|coverage|\.git|\.pi|\.next)\//;
 const safePath = (file: string): boolean => !!file && !file.startsWith("/") && !file.includes("\\") && !file.split("/").some(p => !p || p === "." || p === "..");
 const stampOf = (s: Awaited<ReturnType<typeof lstat>>): string => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.mode}`;
@@ -36,6 +36,13 @@ export class SnapshotReader {
     // Only an unborn symbolic HEAD is an empty baseline; detached/broken states are errors.
     await this.git(root, ["symbolic-ref", "--quiet", "HEAD"], signal);
     return "unborn";
+  }
+  private async resolveBase(root: string, base: string, signal?: AbortSignal): Promise<string> {
+    if (base === "HEAD") return this.head(root, signal);
+    if (!base || base.startsWith("-") || /[\u0000\r\n]/.test(base)) throw new Error(`Invalid base revision: ${base}`);
+    const result = await run("git", ["rev-parse", "--verify", "--end-of-options", `${base}^{commit}`], root, { signal, allowFailure: true });
+    if (result.code !== 0) throw new Error(result.stderr.trim() || `Cannot resolve base revision: ${base}`);
+    return result.stdout.toString().trim();
   }
   private parse(raw: Buffer, index: boolean): Entry[] {
     return raw.toString("utf8").split("\0").filter(Boolean).map(record => {
@@ -186,10 +193,10 @@ export class SnapshotReader {
     }
     return this.finish(files, omissions, entries, "working-tree");
   }
-  async capture(cwd: string, target: Target = "staged", signal?: AbortSignal): Promise<Comparison> {
+  async capture(cwd: string, target: Target = "staged", signal?: AbortSignal, base = "HEAD"): Promise<Comparison> {
     if (target !== "staged" && target !== "working-tree") throw new Error("Target must be staged or working-tree");
     const root = await realpath((await this.git(cwd, ["rev-parse", "--show-toplevel"], signal)).toString().replace(/\n$/, ""));
-    const head = await this.head(root, signal);
+    const head = await this.resolveBase(root, base, signal);
     const index = await this.git(root, ["ls-files", "--stage", "-z"], signal);
     const entries = this.parse(index, true);
     const baseKey = `${root}\0${head}`;
@@ -207,7 +214,7 @@ export class SnapshotReader {
     workEntries.sort((a, b) => a.file.localeCompare(b.file));
     const before = await this.blobSnapshot(root, baseEntries, head, signal);
     const after = target === "staged" ? await this.blobSnapshot(root, entries, digest(index), signal) : await this.workSnapshot(root, workEntries, signal);
-    if (head !== await this.head(root, signal) || !index.equals(await this.git(root, ["ls-files", "--stage", "-z"], signal))
+    if (head !== await this.resolveBase(root, base, signal) || !index.equals(await this.git(root, ["ls-files", "--stage", "-z"], signal))
       || (target === "working-tree" && !untracked.equals(await this.git(root, ["ls-files", "--others", "--exclude-standard", "-z"], signal)))) {
       throw new Error("Repository changed during capture; retry review");
     }

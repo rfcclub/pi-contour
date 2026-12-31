@@ -18,13 +18,13 @@ async function packageVersion(): Promise<string> {
   return manifest.version;
 }
 
-const USAGE = `contour review [--staged|--working-tree] [--json] [--root DIR]
+const USAGE = `contour review [--staged|--working-tree] [--base REV] [--json] [--root DIR]
                [--max-tokens N] [--max-findings N] [--policy FILE] [--checkpoint]
 contour hook install [--root DIR] [--policy FILE]
 contour hook uninstall [--root DIR]
 contour --version
 
-Reviews compare HEAD with an immutable target snapshot. No source or index writes.
+Reviews compare --base REV (default HEAD) with an immutable target snapshot. No source or index writes.
 Exit 0: advisory; 2: explicit boundary policy violations; 1: analysis/usage failure.
 Hooks are opt-in, never overwrite existing hooks, and do not intercept shell commands.
 `;
@@ -36,7 +36,7 @@ export async function main(argv: string[], io = { out: (text: string) => process
     const args = [...argv], command = args.shift();
     const action = command === "hook" ? args.shift() : undefined;
     let root = process.cwd(), target: Target = "staged", explicitTarget = false, json = false, checkpoint = false, policyFile: string | undefined;
-    let maxTokens = 2500, maxFindings = 8;
+    let maxTokens = 2500, maxFindings = 8, base = "HEAD", explicitBase = false;
     while (args.length) {
       const arg = args.shift();
       if (arg === "--json") json = true;
@@ -44,10 +44,11 @@ export async function main(argv: string[], io = { out: (text: string) => process
       else if (arg === "--staged" || arg === "--working-tree") {
         if (explicitTarget) throw new Error("Choose exactly one target");
         explicitTarget = true; target = arg === "--staged" ? "staged" : "working-tree";
-      } else if (["--root", "--policy", "--max-tokens", "--max-findings"].includes(arg ?? "")) {
+      } else if (["--root", "--policy", "--base", "--max-tokens", "--max-findings"].includes(arg ?? "")) {
         const value = args.shift(); if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
         if (arg === "--root") root = resolve(value);
         else if (arg === "--policy") policyFile = value;
+        else if (arg === "--base") { base = value; explicitBase = true; }
         else if (arg === "--max-tokens") maxTokens = Number(value);
         else maxFindings = Number(value);
       } else throw new Error(`Unknown argument: ${arg}`);
@@ -63,7 +64,7 @@ export async function main(argv: string[], io = { out: (text: string) => process
     }
     const options = optionsFor({ maxTokens, maxFindings, boundaries });
     if (command === "hook") {
-      if (json || checkpoint || explicitTarget) throw new Error("Review flags do not apply to hook management");
+      if (json || checkpoint || explicitTarget || explicitBase) throw new Error("Review flags do not apply to hook management");
       if (action === "install") io.out(await installHook(root, fileURLToPath(import.meta.url), policy) + "\n");
       else if (action === "uninstall") io.out(await uninstallHook(root) + "\n");
       else throw new Error("Use hook install or hook uninstall");
@@ -71,11 +72,12 @@ export async function main(argv: string[], io = { out: (text: string) => process
     }
     if (command !== "review") throw new Error(`Unknown command: ${command}`);
     if (checkpoint && target !== "staged") throw new Error("Commit checkpoints require the staged target");
+    if (checkpoint && explicitBase) throw new Error("Commit checkpoints compare HEAD with the staged index");
     const controller = new AbortController();
     const cancel = (): void => controller.abort(new Error("Review cancelled"));
     process.once("SIGINT", cancel); process.once("SIGTERM", cancel);
     try {
-      const report = await new ContourEngine().review(root, target, options, controller.signal);
+      const report = await new ContourEngine().review(root, target, options, controller.signal, base);
       let disclose = true;
       if (checkpoint && !json) {
         disclose = report.totalFindings > 0 || report.coverage.before.length > 0 || report.coverage.after.length > 0;

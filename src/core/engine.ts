@@ -16,11 +16,11 @@ export class ContourEngine {
   private reports = new Lru<ReviewReport>(64, 8 * 1024 * 1024);
   private tail: Promise<unknown> = Promise.resolve();
 
-  async review(root: string, target: Target = "staged", input: Partial<AnalysisOptions> = {}, signal?: AbortSignal): Promise<ReviewReport> {
+  async review(root: string, target: Target = "staged", input: Partial<AnalysisOptions> = {}, signal?: AbortSignal, base = "HEAD"): Promise<ReviewReport> {
     const options = optionsFor(input);
     const task = this.tail.catch(() => {}).then(async () => {
       signal?.throwIfAborted();
-      const comparison = await this.reader.capture(root, target, signal);
+      const comparison = await this.reader.capture(root, target, signal, base);
       const key = `${comparison.root}\0${target}\0${comparison.before.revision}\0${comparison.before.id}\0${comparison.after.id}\0${configId(options)}`;
       const hit = this.reports.get(key);
       if (hit) {
@@ -45,7 +45,7 @@ export class ContourEngine {
       await this.metrics.persist(comparison.root, [...comparison.before.files.values(), ...comparison.after.files.values()]);
       signal?.throwIfAborted();
       // Analysis can take time. A checkpoint must not describe an index that moved meanwhile.
-      const verified = await this.reader.capture(root, target, signal);
+      const verified = await this.reader.capture(root, target, signal, base);
       if (!snapshotValid({ baselineSame: verified.before.id === comparison.before.id, targetSame: verified.after.id === comparison.after.id }).valid) throw new Error("Repository changed during analysis; retry review");
       this.reports.set(key, report, JSON.stringify(report).length * 2); this.stats.reviews++;
       return structuredClone(report);

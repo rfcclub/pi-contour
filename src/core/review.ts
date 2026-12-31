@@ -103,6 +103,19 @@ function collect(before: Model, after: Model, changed: Set<string>, options: Ana
     if (regionOf(edge.from) !== regionOf(edge.to)) push({ category: "coupling", title: `New dependency across directory regions`, evidence: [edge.evidence, { file: edge.to, line: 1, relation: "import target" }], before: 0, after: 1, unit: "direct dependency", question: "Should this region know about that implementation? Directory regions are a proxy, not declared architectural boundaries.", blocking: false });
     for (const policy of options.boundaries) if (inPrefix(edge.from, policy.from) && inPrefix(edge.to, policy.to)) push({ category: "policy", title: `Forbidden dependency: ${policy.from} -> ${policy.to}`, evidence: [edge.evidence], before: 0, after: 1, unit: "explicit boundary violation", question: policy.reason, blocking: true });
   }
+  // Separate Kotlin cross-package branch; relative-import exactImports above stays unchanged.
+  const oldKtPkgs = new Set((before.kotlinImports ?? []).map(e => `${e.from}\0${e.pkg}`));
+  const seenAddedKtPkgs = new Set<string>();
+  const oldKtParseFailed = new Set(before.omissions.filter(gap => !gap.reason.startsWith("unresolved kotlin import:")).map(gap => gap.file));
+  for (const edge of after.kotlinImports ?? []) {
+    const fromPkg = after.files.get(edge.from)?.kotlin?.pkg ?? "";
+    if (!edge.pkg || edge.pkg === fromPkg) continue;
+    if (oldKtParseFailed.has(edge.from) || oldKtParseFailed.has(edge.to)) continue;
+    const key = `${edge.from}\0${edge.pkg}`;
+    if (oldKtPkgs.has(key) || seenAddedKtPkgs.has(key)) continue;
+    seenAddedKtPkgs.add(key);
+    push({ category: "coupling", title: `New cross-package Kotlin import: ${edge.pkg}`, evidence: [edge.evidence, { file: edge.to, line: 1, relation: "import target" }], before: 0, after: 1, unit: "cross-package import", question: `Should package ${fromPkg || "(default)"} depend on ${edge.pkg}?`, blocking: false });
+  }
   const oldComponents = new Set(components(oldImports).map(group => group.join("\0")));
   for (const group of components(imports)) if (!oldComponents.has(group.join("\0"))) {
     const members = new Set(group);
@@ -163,8 +176,9 @@ export async function reviewModels(comparison: Comparison, before: Model, after:
     regions: [...new Set(comparison.changed.map(regionOf))].sort().map(region => ({ region, before: before.regions[region] ?? emptyTotals(), after: after.regions[region] ?? emptyTotals() })),
     findings: selected, totalFindings: all.length, blockingFindings: all.filter(f => f.blocking).length,
     coverage: { before: before.omissions, after: after.omissions, notes: [
-      "JS/TS syntax metrics only; no type checking, behavioral equivalence, or test adequacy claims.",
-      "Exact-token callable clones (>=30 tokens, >=4 source lines); signatures and parameter contracts may differ.",
+      "JS/TS and Kotlin syntax metrics only; no type checking, behavioral equivalence, or test adequacy claims.",
+      "Exact-token callable clones (>=30 tokens, >=4 source lines); identifiers and literals are kept, comments and whitespace ignored.",
+      "Kotlin cross-package coupling treats the package qualifier before the final segment (e.g. a.b for import a.b.Foo or import a.b.*) as the package; unresolved Kotlin imports are listed as omissions, never findings.",
       "Directory regions approximate subsystems. Calls are name-based evidence, not proven runtime targets.",
       "Heat is conserved review exposure, not defect probability. Times are graph scales, not wall-clock age.",
       `Unresolved imports: before ${before.graph.importCoverage?.unresolved ?? 0}, after ${after.graph.importCoverage?.unresolved ?? 0}; external dependencies and unsupported resolution forms are not modeled.`,
