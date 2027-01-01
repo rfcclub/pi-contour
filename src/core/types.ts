@@ -31,6 +31,8 @@ export interface Callable {
   tokenCount: number;
 }
 export interface Pattern { rule: string; line: number; endLine: number; question: string }
+export interface KotlinImport { spec: string; pkg: string; alias?: string; line: number }
+export interface KotlinImportEdge { from: string; to: string; spec: string; pkg: string; evidence: Evidence }
 export interface FileAnalysis {
   facts: SnapshotFacts;
   callables: Callable[];
@@ -39,6 +41,7 @@ export interface FileAnalysis {
   sourceLines: number[];
   patterns: Pattern[];
   diagnostics: string[];
+  kotlin?: { pkg: string; imports: KotlinImport[]; declared: string[] };
 }
 export interface Totals {
   sloc: number;
@@ -60,6 +63,7 @@ export interface Model {
   regions: Record<string, Totals>;
   clones: Array<Array<{ file: string; callable: Callable }>>;
   omissions: Omission[];
+  kotlinImports?: KotlinImportEdge[];
 }
 export interface Evidence { file: string; line: number; endLine?: number; relation?: string; witness?: string }
 type Category = "complexity" | "duplication" | "verbosity" | "coupling" | "cycle" | "policy";

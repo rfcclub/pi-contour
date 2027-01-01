@@ -69,11 +69,13 @@ function collect(before: Model, after: Model, changed: Set<string>, options: Ana
   const push = (finding: Omit<Finding, "id">): void => {
     findings.push({ ...finding, blocking: finding.blocking && evidence({ explicit: finding.category === "policy", direct: finding.evidence.some(site => site.relation === "relative import"), ambiguous: finding.evidence.some(site => site.relation === "possible import") }).blocking, id: digest(JSON.stringify([finding.category, finding.title, finding.evidence, finding.before, finding.after])).slice(0, 20) });
   };
+  const isMetricsOmission = (gap: { reason: string }): boolean => !gap.reason.startsWith("unresolved kotlin import:");
   for (const file of changed) {
     const current = after.files.get(file), previous = before.files.get(file);
     if (!current) continue;
     // Missing baseline extraction must not be interpreted as zero complexity.
-    if ((before.snapshot.files.has(file) && !previous) || before.omissions.some(gap => gap.file === file)) continue;
+    // Unresolved Kotlin imports (e.g. JDK/third-party packages) do not invalidate file metrics.
+    if ((before.snapshot.files.has(file) && !previous) || before.omissions.some(gap => gap.file === file && isMetricsOmission(gap))) continue;
     for (const callable of current.callables) {
       const old = previous?.callables.find(f => f.id === callable.id);
       if (callable.cc > 10 && callable.decisions > (old?.decisions ?? 0)) push({ category: "complexity", title: `${callable.name}: decision load increased`, evidence: [{ file, line: callable.line, endLine: callable.endLine }], before: old?.decisions ?? 0, after: callable.decisions, unit: "decisions (CC = decisions + 1)", question: "Is this additional branching required, or can responsibilities be separated without merely distributing the same decisions?", blocking: false });
@@ -90,18 +92,31 @@ function collect(before: Model, after: Model, changed: Set<string>, options: Ana
   const oldClones = new Map<string, number>();
   for (const analysis of before.files.values()) for (const callable of analysis.callables) oldClones.set(callable.cloneHash, (oldClones.get(callable.cloneHash) ?? 0) + 1);
   for (const group of after.clones) {
-    if (group.some(site => before.omissions.some(gap => gap.file === site.file))) continue;
+    if (group.some(site => before.omissions.some(gap => gap.file === site.file && isMetricsOmission(gap)))) continue;
     const previous = oldClones.get(group[0]!.callable.cloneHash) ?? 0;
     if (group.length <= previous || !group.some(site => changed.has(site.file))) continue;
     push({ category: "duplication", title: "Additional exact-token callable copies", evidence: group.slice(0, 8).map(({ file, callable }) => ({ file, line: callable.line, endLine: callable.endLine, relation: "same body token sequence", witness: callable.name })), before: previous, after: group.length, unit: "copies", question: "Do these implementations represent one responsibility, or is their independence intentional? Compare signatures and surrounding contracts before sharing code.", blocking: false });
   }
   const oldImports = exactImports(before), imports = exactImports(after);
   const oldPairs = new Set(oldImports.map(e => `${e.from}\0${e.to}`));
-  const missingBaseline = new Set(before.omissions.map(gap => gap.file));
+  const missingBaseline = new Set(before.omissions.filter(isMetricsOmission).map(gap => gap.file));
   const added = imports.filter(e => !missingBaseline.has(e.from) && !missingBaseline.has(e.to) && !oldPairs.has(`${e.from}\0${e.to}`));
   for (const edge of added) {
     if (regionOf(edge.from) !== regionOf(edge.to)) push({ category: "coupling", title: `New dependency across directory regions`, evidence: [edge.evidence, { file: edge.to, line: 1, relation: "import target" }], before: 0, after: 1, unit: "direct dependency", question: "Should this region know about that implementation? Directory regions are a proxy, not declared architectural boundaries.", blocking: false });
     for (const policy of options.boundaries) if (inPrefix(edge.from, policy.from) && inPrefix(edge.to, policy.to)) push({ category: "policy", title: `Forbidden dependency: ${policy.from} -> ${policy.to}`, evidence: [edge.evidence], before: 0, after: 1, unit: "explicit boundary violation", question: policy.reason, blocking: true });
+  }
+  // Separate Kotlin cross-package branch; relative-import exactImports above stays unchanged.
+  const oldKtPkgs = new Set((before.kotlinImports ?? []).map(e => `${e.from}\0${e.pkg}`));
+  const seenAddedKtPkgs = new Set<string>();
+  const oldKtParseFailed = new Set(before.omissions.filter(isMetricsOmission).map(gap => gap.file));
+  for (const edge of after.kotlinImports ?? []) {
+    const fromPkg = after.files.get(edge.from)?.kotlin?.pkg ?? "";
+    if (!edge.pkg || edge.pkg === fromPkg) continue;
+    if (oldKtParseFailed.has(edge.from) || oldKtParseFailed.has(edge.to)) continue;
+    const key = `${edge.from}\0${edge.pkg}`;
+    if (oldKtPkgs.has(key) || seenAddedKtPkgs.has(key)) continue;
+    seenAddedKtPkgs.add(key);
+    push({ category: "coupling", title: `New cross-package Kotlin import: ${edge.pkg}`, evidence: [edge.evidence, { file: edge.to, line: 1, relation: "import target" }], before: 0, after: 1, unit: "cross-package import", question: `Should package ${fromPkg || "(default)"} depend on ${edge.pkg}?`, blocking: false });
   }
   const oldComponents = new Set(components(oldImports).map(group => group.join("\0")));
   for (const group of components(imports)) if (!oldComponents.has(group.join("\0"))) {
@@ -163,8 +178,9 @@ export async function reviewModels(comparison: Comparison, before: Model, after:
     regions: [...new Set(comparison.changed.map(regionOf))].sort().map(region => ({ region, before: before.regions[region] ?? emptyTotals(), after: after.regions[region] ?? emptyTotals() })),
     findings: selected, totalFindings: all.length, blockingFindings: all.filter(f => f.blocking).length,
     coverage: { before: before.omissions, after: after.omissions, notes: [
-      "JS/TS syntax metrics only; no type checking, behavioral equivalence, or test adequacy claims.",
-      "Exact-token callable clones (>=30 tokens, >=4 source lines); signatures and parameter contracts may differ.",
+      "JS/TS and Kotlin syntax metrics only; no type checking, behavioral equivalence, or test adequacy claims.",
+      "Exact-token callable clones (>=30 tokens, >=4 source lines); identifiers and literals are kept, comments and whitespace ignored.",
+      "Kotlin cross-package coupling treats the package qualifier before the final segment (e.g. a.b for import a.b.Foo or import a.b.*) as the package; unresolved Kotlin imports are listed as omissions, never findings.",
       "Directory regions approximate subsystems. Calls are name-based evidence, not proven runtime targets.",
       "Heat is conserved review exposure, not defect probability. Times are graph scales, not wall-clock age.",
       `Unresolved imports: before ${before.graph.importCoverage?.unresolved ?? 0}, after ${after.graph.importCoverage?.unresolved ?? 0}; external dependencies and unsupported resolution forms are not modeled.`,
